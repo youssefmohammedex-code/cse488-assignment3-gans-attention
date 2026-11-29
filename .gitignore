@@ -1,0 +1,17 @@
+# datasets are downloaded automatically by torchvision
+data/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# LaTeX build artefacts (report/report.pdf is tracked)
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/main.pdf
+
+# submission bundle
+*.zip
