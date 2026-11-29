@@ -1,0 +1,361 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black]{hyperref}
+
+\graphicspath{{figures/}}
+\setlist{itemsep=2pt,topsep=4pt}
+\newtheorem{proposition}{Proposition}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\pdata}{p_{\mathrm{data}}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\BCE}{\operatorname{BCE}}
+
+\lstset{basicstyle=\ttfamily\footnotesize,keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black},language=Python,frame=single,framerule=0.3pt,
+  breaklines=true,columns=fullflexible,showstringspaces=false}
+
+\title{\textbf{CSE485/CSE488 Deep Learning}\\[2pt]
+  Assignment 3: Generative Adversarial Networks \& Attention\\[4pt]
+  \large Documentation Report}
+\author{\textbf{Youssef Mohammad Elsayed}\\[2pt]
+  Faculty of Engineering, Ain Shams University}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This report covers the two parts of the assignment. \textbf{Part A} implements a fully-connected (vanilla) GAN in PyTorch and trains it adversarially with binary cross-entropy on MNIST and Fashion-MNIST. \textbf{Part B} implements scaled dot-product attention and multi-head attention from scratch, together with padding and causal masks. For each part we give the underlying mathematics, justify the design decisions, and validate the implementation empirically. Both attention modules match PyTorch's reference implementations to within $10^{-5}$, and the GAN produces diverse, non-memorised samples.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Project Overview}
+%=====================================================================
+\begin{table}[H]\centering
+\begin{tabular}{@{}lll@{}}\toprule
+Task & Content & Source file \\ \midrule
+4.1 & Generator \& Discriminator & \texttt{src/gan/models.py} \\
+4.2 & Dual-phase adversarial training with BCE & \texttt{src/gan/train.py} \\
+4.3 & Scaled dot-product attention & \texttt{src/attention/scaled\_dot\_product.py} \\
+4.4 & Multi-head attention \& masks & \texttt{src/attention/multi\_head.py}, \texttt{masks.py} \\
+--- & Unit tests (13) & \texttt{tests/} \\
+--- & Reproducible demo & \texttt{notebooks/demo.ipynb} \\ \bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Part A --- Generative Adversarial Networks}
+%=====================================================================
+\subsection{The adversarial game}
+A GAN \cite{goodfellow2014} trains two networks against each other. The \emph{generator} $G_\theta:\mathcal{Z}\to\mathcal{X}$ maps noise $z\sim p_z=\mathcal{N}(0,I)$ to samples. The \emph{discriminator} $D_\phi:\mathcal{X}\to[0,1]$ estimates the probability that its input came from the data rather than from $G$. They play the minimax game
+\begin{equation}\label{eq:minimax}
+\min_G \max_D \; V(G,D) = \E_{x\sim\pdata}\big[\log D(x)\big] + \E_{z\sim p_z}\big[\log\big(1-D(G(z))\big)\big].
+\end{equation}
+
+\subsection{Derivation: the optimal discriminator}
+\begin{proposition}
+For a fixed $G$ with induced density $p_G$, the discriminator that maximises $V$ is
+$D^*_G(x) = \dfrac{\pdata(x)}{\pdata(x)+p_G(x)}.$
+\end{proposition}
+\begin{proof}
+Write the expectation over $z$ as an expectation over $x=G(z)\sim p_G$:
+\[V(G,D)=\int_x \Big[\pdata(x)\log D(x) + p_G(x)\log\big(1-D(x)\big)\Big]\,dx .\]
+The integrand can be maximised separately for each $x$. For $a,b\ge 0$ not both zero, $f(y)=a\log y+b\log(1-y)$ on $(0,1)$ has $f'(y)=\frac{a}{y}-\frac{b}{1-y}=0 \iff y=\frac{a}{a+b}$. Since $f''(y)=-\frac{a}{y^2}-\frac{b}{(1-y)^2}<0$, this stationary point is the maximum. Setting $a=\pdata(x)$ and $b=p_G(x)$ gives the result.
+\end{proof}
+
+\subsection{Derivation: the generator minimises the Jensen--Shannon divergence}
+Substitute $D^*_G$ into \eqref{eq:minimax} and let $m=\tfrac12(\pdata+p_G)$:
+\begin{align}
+C(G)=\max_D V(G,D) &= \E_{\pdata}\!\Big[\log\frac{\pdata}{\pdata+p_G}\Big]+\E_{p_G}\!\Big[\log\frac{p_G}{\pdata+p_G}\Big]\nonumber\\
+&= \E_{\pdata}\!\Big[\log\frac{\pdata}{2m}\Big]+\E_{p_G}\!\Big[\log\frac{p_G}{2m}\Big]\nonumber\\
+&= -\log 4 + \mathrm{KL}(\pdata\,\|\,m)+\mathrm{KL}(p_G\,\|\,m)
+= -\log 4 + 2\,\mathrm{JSD}(\pdata\,\|\,p_G).
+\end{align}
+$\mathrm{JSD}\ge0$, with equality iff $p_G=\pdata$. So the global optimum is $C^*=-\log4$, reached exactly when the generator reproduces the data distribution. At that point $D^*\equiv\tfrac12$: the discriminator can do no better than a coin flip. This is why we monitor $\E[D(x)]$ and $\E[D(G(z))]$ during training and expect both to approach $0.5$.
+
+\subsection{From the minimax objective to Binary Cross-Entropy}
+For a logit $s$ and target $t\in[0,1]$, the binary cross-entropy is
+\[\BCE(s,t) = -\big[t\log\sigma(s) + (1-t)\log(1-\sigma(s))\big].\]
+With $D(x)=\sigma(s(x))$, the empirical discriminator objective over a mini-batch of $m$ real and $m$ fake samples is
+\begin{equation}
+\mathcal{L}_D = \frac1m\sum_{i=1}^m \BCE\big(s(x_i),1\big) + \frac1m\sum_{i=1}^m \BCE\big(s(G(z_i)),0\big)
+= -\frac1m\sum_i\Big[\log D(x_i)+\log\big(1-D(G(z_i))\big)\Big],
+\end{equation}
+which is exactly $-V$ estimated on the batch. \emph{Minimising $\mathcal{L}_D$ maximises $V$ over $D$.}
+
+\paragraph{Non-saturating generator loss.} Minimising $\log(1-D(G(z)))$ for $G$ is the direct reading of \eqref{eq:minimax}, but its gradient vanishes early in training. Let $s=s(G(z))$:
+\[\frac{\partial}{\partial s}\log\big(1-\sigma(s)\big) = -\sigma(s)\;\xrightarrow{\;D\text{ confident }(\sigma(s)\to0)\;}\;0 .\]
+At the start of training $G$'s samples are poor, so $D$ rejects them confidently, which is exactly when $G$ most needs a gradient. Following \cite{goodfellow2014} we instead \emph{maximise} $\log D(G(z))$, i.e.\ use $\mathcal{L}_G=\BCE(s,1)$:
+\[\frac{\partial}{\partial s}\big[-\log\sigma(s)\big] = -(1-\sigma(s))\;\xrightarrow{\;\sigma(s)\to0\;}\;-1 .\]
+This gives a strong gradient exactly where it is needed. The fixed points are the same as the original game, but the training dynamics are much better. \emph{In words:} the generator is trained to make the discriminator output ``real'', i.e.\ to fool it.
+
+\paragraph{Numerical stability.} The discriminator outputs a raw logit and we use \texttt{BCEWithLogitsLoss}. This computes $\log\sigma(s)=-\operatorname{softplus}(-s)$ with the log-sum-exp trick, and so avoids $\log 0$ when $\sigma(s)$ underflows. It is mathematically identical to Sigmoid followed by BCE.
+
+\subsection{Architecture (Task 4.1)}
+\begin{table}[H]\centering\small
+\begin{tabular}{@{}ll@{}}\toprule
+\textbf{Generator} ($1{,}489{,}424$ params) & \textbf{Discriminator} ($533{,}505$ params)\\ \midrule
+$z\in\mathbb{R}^{100}\sim\mathcal{N}(0,I)$ & $x\in[-1,1]^{784}$ (flattened) \\
+Linear $100\to256$, LeakyReLU(0.2) & Linear $784\to512$, LeakyReLU(0.2), Dropout(0.3)\\
+Linear $256\to512$, BatchNorm, LeakyReLU(0.2) & Linear $512\to256$, LeakyReLU(0.2), Dropout(0.3)\\
+Linear $512\to1024$, BatchNorm, LeakyReLU(0.2) & Linear $256\to1$ \quad (logit)\\
+Linear $1024\to784$, $\tanh$, reshape to $1\times28\times28$ & \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Design justifications.}
+\begin{itemize}
+  \item \textbf{Fully-connected (MLP) networks.} The assignment asks for a \emph{vanilla} GAN, i.e.\ the original formulation of \cite{goodfellow2014}. A $28\times28$ image is small enough that an MLP learns it well.
+  \item \textbf{$\tanh$ output with data scaled to $[-1,1]$.} The generator's range must match the data's range. Otherwise $D$ can tell real from fake by intensity statistics alone. $\tanh$ is also zero-centred and saturates more gently than a sigmoid.
+  \item \textbf{LeakyReLU(0.2) in both networks.} A ReLU has zero gradient for negative inputs. LeakyReLU keeps some gradient there, so more signal flows from $D$ back into $G$, and sparse gradients are a known cause of GAN failure \cite{radford2016}.
+  \item \textbf{BatchNorm in $G$ (hidden layers only).} It normalises the scale of the activations and makes optimisation of $G$ more stable. We leave it off the first layer, which directly embeds the noise.
+  \item \textbf{Dropout in $D$, no BatchNorm.} The main failure mode of vanilla GANs is a discriminator that becomes too strong and saturates. Dropout regularises $D$. BatchNorm in $D$ would couple the statistics of samples within a batch, and real and fake samples arrive in separate batches.
+  \item \textbf{Initialisation $\mathcal{N}(0,0.02)$}, as in DCGAN \cite{radford2016}.
+  \item \textbf{Adam with lr $2\!\times\!10^{-4}$ and $\beta_1=0.5$.} The default $\beta_1=0.9$ gives momentum that carries the players past each other in a moving, non-stationary game. $\beta_1=0.5$ is the standard GAN choice \cite{radford2016}.
+  \item \textbf{One-sided label smoothing} (real target $0.9$) \cite{salimans2016}. This discourages $D$ from becoming over-confident on real data. With target $\alpha$ the optimal discriminator becomes
+$D^*=\alpha\,\pdata/(\pdata+p_G)$. Smoothing only the real label keeps this optimum free of any reward for fakes where $\pdata=0$; smoothing the fake label as well would add one, which is why the smoothing is one-sided.
+\end{itemize}
+
+\subsection{Dual-phase training loop (Task 4.2)}
+\begin{lstlisting}
+for real, _ in loader:
+    z    = torch.randn(b, latent_dim)
+    fake = G(z)
+    # ---- Phase 1: discriminator ----  max_D log D(x) + log(1 - D(G(z)))
+    loss_d = bce(D(real), 0.9) + bce(D(fake.detach()), 0.0)
+    opt_d.zero_grad(); loss_d.backward(); opt_d.step()
+    # ---- Phase 2: generator (non-saturating) ----  max_G log D(G(z))
+    loss_g = bce(D(fake), 1.0)
+    opt_g.zero_grad(); loss_g.backward(); opt_g.step()
+\end{lstlisting}
+\begin{itemize}
+  \item \texttt{fake.detach()} cuts the graph in Phase 1, so $\mathcal{L}_D$ updates only $\phi$. A unit test asserts that no gradient reaches $G$.
+  \item In Phase 2 gradients flow \emph{through} $D$ into $G$, but only \texttt{opt\_g} steps, so $D$ is not updated. Phase 2 re-scores the fakes with the \emph{freshly updated} $D$, which follows the alternating gradient scheme of \cite{goodfellow2014} with $k=1$.
+  \item Settings: batch size 128, 50 epochs, seed 42. Losses, $\E[D(x)]$ and $\E[D(G(z))]$ are logged every epoch, and a fixed noise batch is decoded at epochs 1, 2, 5, 10, 20, 30 and 50 to visualise progress.
+\end{itemize}
+
+\subsection{Results}
+\begin{table}[H]\centering
+\begin{tabular}{@{}lcccc@{}}\toprule
+Dataset (epoch 50) & $\mathcal{L}_D$ & $\mathcal{L}_G$ & $\E[D(x)]$ & $\E[D(G(z))]$ \\ \midrule
+MNIST & 1.364 & 0.839 & 0.458 & 0.443 \\
+Fashion-MNIST & 1.372 & 0.818 & 0.453 & 0.448 \\ \bottomrule
+\end{tabular}
+\caption{Final training statistics (epoch averages).}\label{tab:gan}
+\end{table}
+
+\paragraph{Dynamics (Figure~\ref{fig:curves}).} Neither loss collapses to zero. $\mathcal{L}_D$ rises towards $2\log2\approx1.386$ and $\mathcal{L}_G$ settles around $0.82$--$0.84$, so neither player dominates. Both $\E[D(x)]$ and $\E[D(G(z))]$ converge to about $0.45$. This matches the theory: with real-label smoothing $\alpha=0.9$, the optimal discriminator at $p_G=\pdata$ is $D^*=\alpha\cdot\tfrac12=0.45$ (Section~2.5). In other words, the discriminator can no longer tell real from generated samples apart.
+
+\begin{figure}[H]\centering
+\includegraphics[width=.95\linewidth]{gan_training_curves.png}
+\caption{Losses (top) and mean discriminator outputs (bottom) per epoch.}\label{fig:curves}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.95\linewidth]{progress_mnist.png}
+\caption{The same 16 latent vectors decoded at epochs 1--50 (MNIST). The images go from noise, to blobs, to strokes, to clean digits.}\label{fig:progress}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.95\linewidth]{final_samples.png}
+\caption{100 random samples from the generators after 50 epochs.}\label{fig:samples}
+\end{figure}
+
+\paragraph{Quality and diversity.} All ten digit classes appear in Figure~\ref{fig:samples}, and the Fashion-MNIST samples cover tops, trousers, dresses, sneakers, sandals, boots and bags, so there is no evidence of mode collapse. The samples show the typical weaknesses of an MLP GAN: speckle noise and some malformed digits. The model has no convolutional (spatial) prior, so neighbouring pixels are generated independently. Fashion-MNIST, which has more texture, suffers more. A DCGAN would be the natural next step.
+
+\begin{figure}[H]\centering
+\includegraphics[width=.9\linewidth]{interpolation.png}
+\caption{Linear interpolation in latent space produces smooth semantic transitions.}\label{fig:interp}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.8\linewidth]{nearest_neighbours.png}
+\caption{Generated samples (top rows) and their $L_2$-nearest training images (bottom rows). The two are similar in class and style but not copies, so the generator is not memorising.}\label{fig:nn}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=.9\linewidth]{d_score_hist.png}
+\caption{Discriminator scores on held-out real images and on generated images. The two distributions overlap heavily around $0.45$.}
+\end{figure}
+
+%=====================================================================
+\section{Part B --- Attention}
+%=====================================================================
+\subsection{Scaled dot-product attention (Task 4.3)}
+Given queries $Q\in\mathbb{R}^{T_q\times d_k}$, keys $K\in\mathbb{R}^{T_k\times d_k}$ and values $V\in\mathbb{R}^{T_k\times d_v}$ \cite{vaswani2017},
+\begin{equation}
+\mathrm{Attention}(Q,K,V)=\underbrace{\softmax\!\Big(\frac{QK^\top}{\sqrt{d_k}}+M\Big)}_{A\in\mathbb{R}^{T_q\times T_k}}V,
+\qquad M_{ij}=\begin{cases}0 & \text{key $j$ visible to query $i$}\\ -\infty & \text{masked}\end{cases}
+\end{equation}
+The softmax is taken row-wise. Each output row $i$ is therefore a convex combination $\sum_j A_{ij}v_j$ of the value vectors, weighted by how similar query $i$ is to each key. The implementation is a direct transcription. It returns both the output and $A$ (for visualisation), and it accepts any number of leading batch dimensions.
+
+\subsubsection*{Derivation: why scale by $\sqrt{d_k}$?}
+Assume the components $q_i,k_i$ are independent with zero mean and unit variance. Then
+\[\E[q\cdot k]=\sum_{i=1}^{d_k}\E[q_i]\E[k_i]=0,\qquad
+\mathrm{Var}(q\cdot k)=\sum_{i=1}^{d_k}\mathrm{Var}(q_ik_i)=\sum_{i=1}^{d_k}\E[q_i^2]\E[k_i^2]=d_k .\]
+The logits therefore have standard deviation $\sqrt{d_k}$. For $d_k=64$ typical logit gaps are around $8$, and $e^8\approx3000$, so the softmax becomes nearly one-hot. The softmax Jacobian is
+\[\frac{\partial A_i}{\partial s_j}=A_i(\delta_{ij}-A_j),\]
+and it tends to $0$ as $A$ approaches a one-hot vector (every term contains a factor $A_i(1-A_i)\approx0$ or $A_iA_j\approx0$). Gradients to $Q$ and $K$ then vanish. Dividing by $\sqrt{d_k}$ restores $\mathrm{Var}=1$ for every head size, so the softmax stays in its sensitive regime. Figure~\ref{fig:scaling} confirms this empirically.
+
+\paragraph{Verification.} On random inputs, the implementation matches the closed-form expression and \texttt{torch.nn.functional.scaled\_dot\_product\_attention} to $10^{-6}$, both with and without a causal mask (unit tests \texttt{test\_sdpa\_*}).
+
+\paragraph{Scaling experiment.} We draw $q,k\sim\mathcal{N}(0,I)$, compute 16 attention logits per query, and back-propagate a random upstream gradient through the softmax.
+\begin{table}[H]\centering
+\begin{tabular}{@{}rcc|cc|cc@{}}\toprule
+$d_k$ & $\mathrm{Var}(q\!\cdot\!k)$ & $\mathrm{Var}(q\!\cdot\!k/\sqrt{d_k})$ & $\max_j A_j$ raw & scaled & $\|\nabla_s\|$ raw & scaled \\ \midrule
+4    & 4.1    & 1.020 & 0.433 & 0.239 & 0.289 & 0.279 \\
+16   & 16.0   & 0.999 & 0.679 & 0.243 & 0.238 & 0.286 \\
+64   & 63.7   & 0.996 & 0.842 & 0.246 & 0.148 & 0.288 \\
+256  & 256.4  & 1.002 & 0.922 & 0.244 & 0.081 & 0.286 \\
+1024 & 1024.2 & 1.000 & 0.962 & 0.248 & 0.041 & 0.286 \\ \bottomrule
+\end{tabular}
+\end{table}
+\noindent The measured variance equals $d_k$, exactly as derived. Without scaling, the largest attention weight approaches $1$ (saturation) and the gradient shrinks about $7\times$ between $d_k=4$ and $d_k=1024$. With scaling, both quantities stay constant across head sizes.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{scaling_experiment.png}
+\caption{Effect of the $1/\sqrt{d_k}$ factor on logit variance, softmax saturation and gradient magnitude.}\label{fig:scaling}
+\end{figure}
+
+\subsection{Multi-head attention (Task 4.4)}
+\begin{equation}
+\begin{aligned}
+\mathrm{MultiHead}(Q,K,V)&=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)\,W^O,\\
+\mathrm{head}_i&=\mathrm{Attention}(QW^Q_i,\;KW^K_i,\;VW^V_i),
+\end{aligned}
+\end{equation}
+with $W^Q_i,W^K_i,W^V_i\in\mathbb{R}^{d_{model}\times d_k}$, $W^O\in\mathbb{R}^{hd_k\times d_{model}}$ and $d_k=d_{model}/h$.
+
+\paragraph{Parallel implementation.} We do not loop over $h$ small projections. Instead, the per-head matrices are stacked column-wise into one $d_{model}\times d_{model}$ linear layer per role (Q, K, V). The output is reshaped and transposed:
+\[(B,T,d_{model})\xrightarrow{\text{view}}(B,T,h,d_k)\xrightarrow{\text{transpose}(1,2)}(B,h,T,d_k).\]
+The head dimension now acts as a batch dimension, so a single call to the scaled dot-product attention computes all heads in parallel, giving scores of shape $(B,h,T_q,T_k)$. The inverse reshape concatenates the heads before $W^O$.
+
+\paragraph{Cost.} Parameters: $4d_{model}^2+4d_{model}$ (with biases), \emph{independent of $h$}. Compute: $O(T\,d_{model}^2)$ for the projections plus $O(T^2 d_{model})$ for the scores. The total is the same as one head of full width, because each head works in a $d_k=d_{model}/h$ subspace.
+
+\paragraph{Why several heads?} A single softmax row is \emph{one} weighted average, so one head can only focus on one ``kind'' of relationship per position. If it tries to attend to several things at once, their values are blurred together. With $h$ heads, each position can retrieve information from $h$ different positions or relations at the same time. Each relation is computed in its own learned subspace (syntax, position, content and so on), and $W^O$ then mixes them \cite{vaswani2017}.
+
+\subsubsection*{How attention masks are applied}
+A mask is applied \emph{additively to the logits before the softmax}: blocked entries are set to $-\infty$. Then
+\[A_{ij}=\frac{e^{s_{ij}+M_{ij}}}{\sum_{l}e^{s_{il}+M_{il}}}=\begin{cases}\dfrac{e^{s_{ij}}}{\sum_{l\,\in\,\mathrm{visible}(i)}e^{s_{il}}} & j \text{ visible}\\[2mm] 0 & j\text{ masked}\end{cases}\]
+Masked keys get exactly zero weight, and the remaining weights still form a probability distribution. Zeroing weights \emph{after} the softmax would leave rows that do not sum to one and would leak gradient. In code we store masks as booleans (\texttt{True} = attend) and use \texttt{masked\_fill(\textasciitilde mask, -inf)}. A query with \emph{no} visible key would give $0/0=\mathrm{NaN}$; we define its output as zero.
+
+Masks are shaped to \textbf{broadcast} against the $(B,h,T_q,T_k)$ score tensor:
+\begin{table}[H]\centering
+\begin{tabular}{@{}llp{8.3cm}@{}}\toprule
+Mask & Shape & Semantics \\ \midrule
+Padding & $(B,1,1,T_k)$ & key $j$ of sequence $b$ is padding $\Rightarrow$ hidden from every head and every query \\
+Causal (look-ahead) & $(1,1,T_q,T_k)$ & lower-triangular; query $i$ sees keys $j\le i$; shared by all sequences and heads \\
+Combined & $(B,1,T_q,T_k)$ & logical AND (broadcast) of the two \\ \bottomrule
+\end{tabular}
+\end{table}
+\noindent The padding mask is needed whenever sequences of different lengths are batched. The causal mask enforces the autoregressive factorisation $p(x)=\prod_t p(x_t\mid x_{<t})$ in decoders: without it, position $t$ could see the token it is supposed to predict.
+
+\subsubsection*{Empirical validation}
+\paragraph{Equivalence with PyTorch.} After copying weights into \texttt{torch.nn.MultiheadAttention}, our outputs and per-head attention weights agree to $10^{-5}$. This holds without a mask and with a combined padding + causal mask. Note that PyTorch uses the \emph{opposite} boolean convention (\texttt{True} = blocked), so the masks are negated when passed to it. For $d_{model}=32$ the parameter count is $4224=4\cdot32^2+4\cdot32$.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{masks.png}
+\caption{Top: the masks for a sequence of length 4 padded to 6. Bottom: the resulting attention weights of one head. Masked entries are exactly $0$, and each row still sums to $1$ over its visible keys.}\label{fig:masks}
+\end{figure}
+
+\paragraph{The causal mask blocks future information.} We perturb tokens 5--7 of an 8-token sequence with large noise and measure the maximum change in each output position:
+\begin{center}\small
+\begin{tabular}{@{}lcccccccc@{}}\toprule
+position & 0&1&2&3&4&5&6&7\\ \midrule
+causal mask & 0&0&0&0&0&8.82&16.68&15.16\\
+no mask & 7.34&5.21&14.91&9.04&8.99&5.65&16.54&15.16\\ \bottomrule
+\end{tabular}\end{center}
+With the causal mask, outputs 0--4 are \emph{exactly} unchanged. Without it, every position is affected.
+
+\paragraph{What the heads learn: sequence reversal.} A single MHA layer ($d_{model}=64$, $h=4$) with token and positional embeddings is trained for 400 steps to reverse 10-digit sequences. To output $x_{T-1-i}$ at position $i$, query $i$ must attend to key $T-1-i$. Without a mask the model reaches \textbf{100\%} accuracy, and every head learns the predicted \emph{anti-diagonal} pattern (Figure~\ref{fig:rev}, top). The heads are partly redundant here because the task only needs one relation.
+
+The same model trained \emph{with a causal mask} reaches 100\% on positions 5--9 but only chance level ($\approx$10\%) on positions 0--4 (mean 55\%). For $i<5$ the target $x_{9-i}$ lies in the future, and the mask has removed it from view. The attention maps (Figure~\ref{fig:rev}, bottom) show the anti-diagonal only in the lower half; in the upper half the heads fall back to visible keys. This is a direct demonstration that masking removes information, which is exactly what an autoregressive decoder needs.
+
+\begin{figure}[H]\centering
+\includegraphics[width=\linewidth]{reversal_heads.png}
+\caption{Per-head attention for one test sequence on the reversal task, without (top) and with (bottom) a causal mask.}\label{fig:rev}
+\end{figure}
+\begin{figure}[H]\centering
+\includegraphics[width=.6\linewidth]{reversal_accuracy.png}
+\caption{Per-position accuracy on the reversal task.}
+\end{figure}
+
+%=====================================================================
+\section{Answers to Conceptual Questions}
+%=====================================================================
+The assignment brief does not list explicit questions. We therefore answer (A) the questions posed in the course's GAN lecture, Attention lecture and Tutorial~08, in the order they appear there, and (B) the design questions that come up when implementing Tasks 4.1--4.4. The notation follows the lectures: $p_G$ is the generator distribution and $V(G,D)$ is the minimax objective. The Attention lecture covers RNN-based attention only, so Tasks 4.3--4.4 go beyond it. Q8 connects the two formulations.
+
+\subsection*{A. Questions raised in the lectures and tutorial}
+
+\paragraph{Q1. ``Why is this particular objective a good idea?''} \emph{(GAN lecture, Optimality; Tutorial~08, Part~03)}\\
+Because its global minimum is reached exactly when $p_G=\pdata$, which is the goal. For any $G$ the optimal discriminator is $D^*_G=\pdata/(\pdata+p_G)$. Substituting it gives $\min_G\,2\,\mathrm{JSD}(\pdata\|p_G)-\log4$, and $\mathrm{JSD}\ge0$ with equality only when the distributions match (Sections~2.2--2.3). The lecture adds two caveats. (1) $G$ and $D$ are networks of fixed architecture, so they may not be able to represent $D^*$ and $G^*$. (2) The result says nothing about whether alternating gradient updates \emph{converge} there. Our runs are consistent with the theory but do not prove it: $\E[D(x)]$ and $\E[D(G(z))]$ both settle at $0.45$, which is $D^*$ at $p_G=\pdata$ under our label smoothing (Table~\ref{tab:gan}).
+
+\paragraph{Q2. ``At the start of training $D(G(z))\approx0$: what is the generator's gradient?''} \emph{(GAN lecture, vanishing gradients; Tutorial~08)}\\
+Almost zero. Near $D(G(z))=0$ the curve $\log(1-D(G(z)))$ is flat: with respect to the logit its gradient is $-\sigma(s)\to0$. The fix given in the lecture is to train $G$ to \emph{minimise} $-\log D(G(z))$ instead. This has the same goal (make $D(G(z))$ large) and the same fixed point, but its gradient $-(1-\sigma(s))\to-1$ is steep exactly where $G$ is worst. In BCE terms, the generator is trained with target label $1$ (Section~2.4), and that is what our training loop does.
+
+\paragraph{Q3. ``We are not minimising any overall loss --- no training curves to look at!'' How is training monitored?} \emph{(GAN lecture, alternating updates)}\\
+Correct: $D$ ascends $V$ while $G$ descends it, so neither loss is expected to go to zero, and a falling $\mathcal{L}_G$ need not mean better images. Instead we watch for \emph{balance}. At the equilibrium $D^*\equiv\frac12$, which gives $\mathcal{L}_D=2\log2\approx1.386$ (without smoothing) and $\mathcal{L}_G=\log2\approx0.693$; with our smoothing of $0.9$ the target is $D^*=0.45$. A $\mathcal{L}_D\to0$ means $D$ has won and $G$'s gradients have vanished. Because the losses are not a quality measure, we also decode a \emph{fixed} noise batch at several epochs (Figure~\ref{fig:progress}) and judge the samples directly.
+
+\paragraph{Q4. ``Why is training GANs hard?''} \emph{(GAN lecture; Tutorial~08, Part~04)}
+\begin{enumerate}[label=(\alph*)]
+  \item \textbf{Non-convergence.} The lecture's example $\min_x\max_y V(x,y)=xy$ has its equilibrium at $(0,0)$, but each player keeps undoing the other's move, and the state cycles through four sign patterns forever. Simultaneous gradient steps $x\leftarrow x-\eta y$, $y\leftarrow y+\eta x$ are multiplication by $\left(\begin{smallmatrix}1&-\eta\\ \eta&1\end{smallmatrix}\right)$, whose eigenvalues have modulus $\sqrt{1+\eta^2}>1$. So the iterates actually \emph{spiral outward}. Gradient play does not, in general, find saddle points.
+  \item \textbf{A better $D$ makes it worse.} When $\pdata$ and $p_G$ barely overlap, $D$ can separate them perfectly. It then becomes flat around the fake samples and $G$'s gradient is almost zero.
+  \item \textbf{The divergence ignores distance.} With non-overlapping supports, $\mathrm{JSD}=\log2$ whether the distributions are ``really far apart'' or ``really close together'', so the loss gives $G$ no sense of direction \cite{arjovsky2017}.
+  \item \textbf{Mode collapse.} Once $G$ finds outputs that fool $D$, it keeps producing them and covers only a few modes of $\pdata$. In our runs all ten MNIST digits and all major Fashion-MNIST categories appear (Figure~\ref{fig:samples}), so we saw no collapse. Label smoothing and dropout in $D$ help by stopping $D$ from becoming over-confident.
+\end{enumerate}
+
+\paragraph{Q5. ``How can we make it better?''} \emph{(GAN lecture, WGAN; Tutorial~08)}\\
+Replace the JSD with a distance that \emph{does} account for how far apart the distributions are: the Earth Mover's (Wasserstein) distance, the minimum cost (mass $\times$ distance) of moving one distribution's ``dirt'' into the shape of the other. The lecture's example uses $P=(3,2,1,4)$ and $Q=(1,2,4,3)$ on four adjacent piles. Scanning left to right, the surplus that must be carried over each boundary is $2$, then $2+0=2$, then $2-3=-1$. So $W=|2|+|2|+|{-1}|=5$, as stated in the lecture. This leads to WGAN and WGAN-GP \cite{arjovsky2017}. Architectural improvements (DC-GAN, progressive growing, StyleGAN) and conditioning (conditional GANs) improve quality further. The assignment asks for a \emph{vanilla} GAN, so we kept the original objective and used only lightweight stabilisers.
+
+\paragraph{Q6. Are the generated samples new, or copies of the training set?} \emph{(GAN lecture and Tutorial~08, ``Results'' slides)}\\
+The lecture judges this the same way we do: show each sample next to its nearest training image. Ours are similar in class and style but are not copies (Figure~\ref{fig:nn}). Walking in a straight line between two latent vectors gives smooth, plausible transitions (Figure~\ref{fig:interp}), as in the lecture's DC-GAN interpolation slide. A memorising model would jump abruptly between stored images.
+
+\paragraph{Q7. Seq2seq bottleneck: ``What if $T=1000$?''} \emph{(Attention lecture)}\\
+Without attention, the whole input sequence must be squeezed into one fixed-size context vector $c=h_T$. For long inputs, information about early tokens is overwritten, and gradients must travel through $T$ recurrent steps. Attention removes the bottleneck. At every decoder step a \emph{new} context vector $c_t=\sum_i a_{t,i}h_i$ looks directly at all encoder states, so any input position is one step away ($O(1)$ path length instead of $O(T)$). Self-attention (Tasks 4.3--4.4) goes further and drops the recurrence altogether: all positions are processed in parallel, at a cost of $O(T^2)$ time and memory.
+
+\paragraph{Q8. How does scaled dot-product attention relate to the attention in the lecture?} \emph{(Attention lecture $\to$ Task~4.3)}\\
+The lecture computes alignment scores $e_{t,i}=f_{att}(s_{t-1},h_i)$ with a small MLP, normalises them as $a_{t,:}=\softmax(e_{t,:})$ (so $0<a_{t,i}<1$ and $\sum_i a_{t,i}=1$), and forms $c_t=\sum_i a_{t,i}h_i$. Scaled dot-product attention is the same three steps with these substitutions:
+\[\underbrace{q_t=s_{t-1}W^Q}_{\text{query}},\qquad \underbrace{k_i=h_iW^K}_{\text{key}},\qquad \underbrace{v_i=h_iW^V}_{\text{value}},\qquad f_{att}(s_{t-1},h_i)=\frac{q_t\cdot k_i}{\sqrt{d_k}} .\]
+Row $t$ of $A=\softmax(QK^\top/\sqrt{d_k})$ is exactly the lecture's $a_{t,:}$, and row $t$ of $AV$ is its context vector $c_t$. The learned MLP is replaced by a dot product, and that has three advantages. Every score for every query is computed at once as one matrix product (parallel, GPU-friendly). Separate key and value projections decouple ``what to match on'' from ``what to retrieve''. And masking (Section~3.2) can still give chosen positions exactly zero weight while each row stays a distribution.
+
+\paragraph{Q9. The decoder ``treats $h_i$ as an unordered set''. What does that imply?} \emph{(Attention lecture)}\\
+Attention depends only on \emph{which} keys and values are present, not on their order. Permuting the key/value pairs leaves every output unchanged, and permuting the queries permutes the outputs in the same way (permutation equivariance). This is why the lecture can apply the same mechanism to a grid of CNN image features for captioning. It also means pure self-attention has \emph{no notion of position}. Sequence reversal, for example, is not a permutation-equivariant function, so it is impossible without positional information. That is why our reversal model (Section~3.2) adds learned positional embeddings to the token embeddings. Transformers add positional encodings for the same reason.
+
+\subsection*{B. Implementation questions}
+
+\paragraph{Q10. Why must the fake batch be detached in the discriminator step?}
+$\mathcal{L}_D$ should update only $D$. Without \texttt{detach()}, back-propagation would also compute (and accumulate) gradients in $G$ that push $G$ to make its samples \emph{easier} to detect, the opposite of its goal. Detaching also saves the compute of back-propagating through $G$. A unit test checks this.
+
+\paragraph{Q11. Why divide by $\sqrt{d_k}$?}
+$\mathrm{Var}(q\cdot k)=d_k$ for unit-variance components. Unscaled logits make the softmax saturate, and its Jacobian $A_i(\delta_{ij}-A_j)$ then vanishes. Scaling keeps the logit variance at 1 for every head size (Section~3.1, Figure~\ref{fig:scaling}).
+
+\paragraph{Q12. Why use multiple heads rather than one large head?}
+The cost and parameter count are the same, but $h$ heads give $h$ independent attention distributions per position, each in its own learned subspace. One head would have to average different relations into one distribution. In our reversal experiment every head learns the anti-diagonal routing the task requires.
+
+\paragraph{Q13. Why is the mask applied before the softmax, as $-\infty$?}
+$e^{-\infty}=0$ gives exactly zero weight, and the normalisation runs over the visible keys only, so each row is still a probability distribution. Masking after the softmax breaks normalisation, and using a finite large negative number can leak a little probability.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+We implemented and analysed a vanilla GAN and the attention mechanism of the Transformer. The GAN derivations explain the design: BCE corresponds directly to the minimax value, the optimal discriminator turns the game into JSD minimisation, and the non-saturating loss fixes the vanishing early gradient. Our training runs reproduce the expected dynamics. For attention, the $\sqrt{d_k}$ scaling and the $-\infty$ masking rule were derived and verified empirically. Our implementations agree with PyTorch's reference modules to $10^{-5}$, including under padding and causal masks.
+
+\begin{thebibliography}{9}
+\bibitem{goodfellow2014} I.~Goodfellow et~al., ``Generative Adversarial Nets,'' \emph{NeurIPS}, 2014.
+\bibitem{radford2016} A.~Radford, L.~Metz, S.~Chintala, ``Unsupervised Representation Learning with Deep Convolutional GANs,'' \emph{ICLR}, 2016.
+\bibitem{salimans2016} T.~Salimans et~al., ``Improved Techniques for Training GANs,'' \emph{NeurIPS}, 2016.
+\bibitem{arjovsky2017} M.~Arjovsky, S.~Chintala, L.~Bottou, ``Wasserstein GAN,'' \emph{ICML}, 2017.
+\bibitem{vaswani2017} A.~Vaswani et~al., ``Attention Is All You Need,'' \emph{NeurIPS}, 2017.
+\end{thebibliography}
+\end{document}
